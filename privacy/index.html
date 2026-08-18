@@ -1,0 +1,307 @@
+<!DOCTYPE html><html lang="fr" data-theme="default-dark" style="color-scheme:dark"><head><script>window.__hfAuthOrigin="https://auth.higgsfield.app";/**
+ * Approval client SDK — the browser half of the approval flow (paired with
+ * approve.html), injected into every app page. A real file, imported as text and
+ * bundled at deploy (see injected-sdk.ts + the router wrangler). Runs in the
+ * untrusted app page: plain ES5, idempotent (window.__hfPatched), fully
+ * try/catch-wrapped, installed inline+synchronous at <head> so it's present
+ * before any app code runs.
+ *
+ * There is exactly ONE approval trigger: window.hf.requestGeneration(model,
+ * params, opts). The app calls it on the user's Generate action; the modal is
+ * visible exactly while the returned promise is pending. Approve resolves the
+ * minted single-use intent id, which the app threads to its server function and
+ * the fnf SDK adapter sends as the submit body's confirmation_token; cancel
+ * rejects with a DOMException named AbortError (a user choice, not a failure).
+ * Enforcement is entirely server-side: the outbound spend gate 403s any
+ * POST /jobs/submit that doesn't carry a matching minted approval (see
+ * outbound-worker/src/spend-gate.ts), so an app that skips the call gets a
+ * self-describing failed submit, never a silent spend. This SDK never inspects
+ * request bodies and never opens a modal on its own.
+ */
+(function () {
+  try {
+    if (window.__hfPatched) return;
+    window.__hfPatched = true;
+    var of = window.fetch;
+    if (typeof of !== "function") return;
+    // Approval surface origin (auth.<zone>, serving the consent page at
+    // /approve). Preferred source: the origin the router stamps ahead of this
+    // script (injected-sdk.ts) — apps can be served on CUSTOM DOMAINS, where
+    // deriving from the page host would fabricate a non-existent
+    // auth.<customdomain>. Host derivation stays as the fallback for stale
+    // cached HTML that predates the stamp.
+    var APPROVE =
+      typeof window.__hfAuthOrigin === "string" && window.__hfAuthOrigin.indexOf("https://") === 0
+        ? window.__hfAuthOrigin
+        : "https://auth." + location.host.split(".").slice(1).join(".");
+    window.__hfFetches = window.__hfFetches || [];
+
+    // Single-flight: at most ONE approval modal at a time. A fast double-click (or
+    // an app firing two requests) would otherwise open a second scrim+iframe stacked
+    // on the first — so a second approve() while one is open returns the in-flight
+    // promise instead of opening another modal.
+    var openModal = null;
+
+    // The modal is a cross-origin iframe of auth.<zone>/approve: the app cannot
+    // read or script it, and WHO may frame the page is pinned server-side by its
+    // frame-ancestors. The page itself obtains the authoritative price from fnf
+    // before enabling Generate; app-supplied display prices are intentionally
+    // ignored. (The app DOM could still overlay the iframe — the spend gate's
+    // server-side job binding is what makes a spoofed click worthless.)
+    function approve(job) {
+      if (openModal) return openModal;
+      openModal = new Promise(function (resolve, reject) {
+        var grant = null;
+        var ready = false;
+        var done = false;
+        var openedAt = Date.now();
+
+        // Three parent layers so the iframe body can stay fully TRANSPARENT and
+        // still show no white edge:
+        //  - scrim: full-screen div carrying the blur (backdrop-filter samples the
+        //    real app behind it) + a dark tint.
+        //  - wrap: a rounded, overflow:hidden div that CLIPS the iframe. The iframe
+        //    overlaps the backdrop-filter scrim, so Chromium backs its layer
+        //    opaquely; the iframe's OWN border-radius doesn't reliably clip that
+        //    layer (leaving white corners), but a parent clip does. So the corners
+        //    outside the radius are clipped away → the blurred scrim shows through,
+        //    no white ring.
+        //  - frame: the iframe, fully transparent, filling wrap. Its page paints
+        //    only the card (edge-to-edge, no radius — wrap provides the rounding).
+        var scrim = document.createElement("div");
+        scrim.style.cssText =
+          "position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,0.28);" +
+          "-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)";
+        var wrap = document.createElement("div");
+        // opacity:0 until the page reports its height so the modal fades in at its
+        // final size (no empty-frame flash, no height re-center / layout shift).
+        // Round with clip-path (not just border-radius + overflow): clip-path is
+        // applied in the COMPOSITOR, so it clips the cross-origin iframe's own
+        // layer edge cleanly. border-radius/overflow only clip the shape and leave
+        // the iframe's opaque WHITE base fringing at the rounded corners (the white
+        // peek). background = card color as a second line of defense. Both the wrap
+        // and the iframe carry the clip; keep 24px in sync with the card radius.
+        wrap.style.cssText =
+          "position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);" +
+          "width:min(400px,calc(100vw - 32px));height:188px;border-radius:24px;overflow:hidden;" +
+          "-webkit-clip-path:inset(0 round 24px);clip-path:inset(0 round 24px);" +
+          "background:#23262a;opacity:0;transition:opacity 0.12s ease;z-index:2147483647";
+        var frame = document.createElement("iframe");
+        // referrerPolicy="origin": the page's frame-ancestors admits a registered
+        // CUSTOM DOMAIN only when this origin arrives as the Referer (approve.ts).
+        frame.referrerPolicy = "origin";
+        frame.src = APPROVE + "/approve";
+        frame.allowTransparency = "true";
+        frame.style.cssText =
+          "display:block;width:100%;height:100%;border:0;border-radius:24px;" +
+          "-webkit-clip-path:inset(0 round 24px);clip-path:inset(0 round 24px);background:#23262a";
+        wrap.appendChild(frame);
+        var revealTimer = null;
+
+        function cleanup() {
+          if (done) return;
+          done = true;
+          clearTimeout(revealTimer);
+          window.removeEventListener("message", onMessage);
+          document.removeEventListener("keydown", onKey, true);
+          wrap.remove();
+          scrim.remove();
+        }
+
+        function beacon(outcome) {
+          if (!grant) return;
+          try {
+            var payload = JSON.stringify({
+              grant: grant,
+              outcome: outcome,
+              ms_open: Date.now() - openedAt,
+            });
+            var url = APPROVE + "/approve/outcome";
+            if (navigator.sendBeacon) {
+              navigator.sendBeacon(url, new Blob([payload], { type: "text/plain" }));
+            } else {
+              of(url, { method: "POST", body: payload, mode: "no-cors", keepalive: true }).catch(
+                function () {},
+              );
+            }
+          } catch (e) {}
+        }
+
+        // Dismiss = the same "denied" path as the modal's Cancel button, so the
+        // caller turns it into an AbortError (a cancel, not a failure).
+        function dismiss() {
+          if (done) return;
+          cleanup();
+          beacon("denied");
+          var error = new Error("hf: denied");
+          error.hfReason = "denied";
+          reject(error);
+        }
+
+        function onKey(event) {
+          if (event.key === "Escape" || event.keyCode === 27) dismiss();
+        }
+
+        function sendRequest() {
+          if (!ready || !grant || done) return;
+          frame.contentWindow.postMessage(
+            { source: "hf-approve", type: "request", grant: grant, job: job },
+            APPROVE,
+          );
+        }
+
+        function onMessage(event) {
+          if (event.origin !== APPROVE || event.source !== frame.contentWindow) return;
+          var data = event.data || {};
+          if (data.source !== "hf-approve") return;
+          // Size the clip wrapper to the page's reported card height, and reveal
+          // ONLY once sized — modal fades in at its final height (no shift/flash).
+          if (typeof data.h === "number" && data.h > 0) {
+            wrap.style.height = data.h + "px";
+            clearTimeout(revealTimer);
+            wrap.style.opacity = "1";
+          }
+          if (data.type === "ready") {
+            ready = true;
+            sendRequest();
+            return;
+          }
+          if (data.type !== "result") return;
+          cleanup();
+          if (data.ok && typeof data.intentId === "string") {
+            resolve(data.intentId);
+            return;
+          }
+          beacon("denied");
+          var error = new Error("hf: " + (data.reason || "denied"));
+          error.hfReason = data.reason || "denied";
+          reject(error);
+        }
+
+        window.addEventListener("message", onMessage);
+        // Close on background (scrim) click and on Escape. The scrim sits behind
+        // the card (wrap), so a click on it is a click OUTSIDE the modal. Escape
+        // is captured on the parent; the page also handles Escape when focus is
+        // inside the iframe (see approve-ui).
+        scrim.addEventListener("click", dismiss);
+        document.addEventListener("keydown", onKey, true);
+        document.documentElement.appendChild(scrim);
+        document.documentElement.appendChild(wrap);
+        // Fallback: reveal at the default height if the page never reports its
+        // size, so the modal is never stuck hidden.
+        revealTimer = setTimeout(function () {
+          wrap.style.opacity = "1";
+        }, 500);
+
+        of("/__auth/approval-grant", { method: "POST" })
+          .then(function (r) {
+            return r
+              .json()
+              .catch(function () {
+                return {};
+              })
+              .then(function (b) {
+                return { s: r.status, b: b };
+              });
+          })
+          .then(function (x) {
+            if (!x.b || !x.b.grant) {
+              cleanup();
+              reject(
+                new Error(
+                  x.s === 401 ? "hf: not signed in" : "hf: approval unavailable (" + x.s + ")",
+                ),
+              );
+              return;
+            }
+            grant = x.b.grant;
+            sendRequest();
+          })
+          .catch(function (error) {
+            cleanup();
+            reject(error);
+          });
+
+        setTimeout(function () {
+          if (!done) {
+            cleanup();
+            beacon("timeout");
+            reject(new Error("hf: approval timeout"));
+          }
+        }, 120000);
+      });
+      // Release the single-flight lock once this approval settles, so the next
+      // genuine generation can open a fresh modal.
+      var release = function () {
+        openModal = null;
+      };
+      openModal.then(release, release);
+      return openModal;
+    }
+
+    // Observability-only fetch patch: request log for debugging (__hfFetches +
+    // console). No interception, no body inspection, no classification — the
+    // approval flow is driven solely by window.hf.requestGeneration.
+    window.fetch = function (input, init) {
+      try {
+        var url = typeof input === "string" ? input : (input && input.url) || String(input);
+        var method = (init && init.method) || (input && input.method) || "GET";
+        window.__hfFetches.push({ url: url, method: method, ts: Date.now() });
+        console.log("[hf-fetch]", method, url);
+      } catch (e) {}
+      return of.apply(this, arguments);
+    };
+
+    // Public SDK. The app contract (see the builder instructions and
+    // docs/generation-approval): call this on the Generate action with the SDK
+    // WIRE shape of the exact submission (wire.jobSetType + wire.params — the
+    // approval is bound server-side to the hash of {job_set_type, params} of the
+    // actual submit body), thread the resolved intent id to the server as the
+    // confirmation token, and render a cancel quietly. opts.credits is an
+    // optional display-only estimate shown in the modal. The id is a token:
+    // never logged here, and apps must not log it either.
+    window.hf = {
+      requestGeneration: function (model, params, opts) {
+        // Fail fast on a bad job identity, BEFORE any UI. The approve page
+        // (protocol.ts) silently ignores a request whose job_set_type isn't a
+        // non-empty string or whose params don't survive structured clone —
+        // which would leave the modal stuck on "Waiting for the app…" with no
+        // way to reply. A typed rejection shows the app its own bug instead.
+        if (typeof model !== "string" || !model) {
+          return Promise.reject(
+            new TypeError("hf: requestGeneration(model, params) — model must be a non-empty string"),
+          );
+        }
+        if (typeof structuredClone === "function") {
+          try {
+            structuredClone(params);
+          } catch (e) {
+            return Promise.reject(
+              new TypeError("hf: requestGeneration params must be structured-cloneable (plain JSON)"),
+            );
+          }
+        }
+        return approve({ job_set_type: model, params: params }).then(
+          function (id) {
+            console.log("[hf] approved");
+            return id;
+          },
+          // Cancel → AbortError, per the app contract ("render a quiet cancelled
+          // state"). Other failures (not signed in, unavailable, timeout) bubble
+          // as-is — those ARE failures.
+          function (e) {
+            if (e && e.hfReason === "denied") {
+              console.log("[hf] cancelled");
+              throw new DOMException("Generation cancelled", "AbortError");
+            }
+            throw e;
+          },
+        );
+      },
+    };
+  } catch (e) {}
+})();
+</script><meta charSet="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><link rel="preload" as="image" href="/assets/logo-wordmark.png"/><link rel="stylesheet" href="/assets/styles-C9P_Fspt.css" data-precedence="default"/><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@300..900&amp;family=IBM+Plex+Sans+Arabic:wght@300;400;500;600;700&amp;family=IBM+Plex+Mono:wght@400;500;600&amp;display=swap" data-precedence="default"/><script src="https://www.googletagmanager.com/gtag/js?id=G-L9TXMDE8NM" async=""></script><title>Politique de confidentialité | Hey! JAG Algérie</title><meta name="author" content="Higgsfield"/><meta property="og:title" content="Hey! JAG Algérie | Une seule app, toute votre ville"/><meta property="og:description" content="JAG Food, JAG Ride, JAG Women, JAG Heroes, JAG Jobs, JAG Stay et Hey! JAG POS: l&#x27;app tout-en-un propulsée par votre communauté, en français, en darja et en anglais."/><meta property="og:type" content="website"/><meta name="twitter:card" content="summary_large_image"/><meta name="twitter:site" content="@Higgsfield"/><meta property="og:image" content="/assets/og-card.png"/><meta name="twitter:image" content="/assets/og-card.png"/><meta name="theme-color" content="#131315"/><meta name="description" content="Politique de confidentialité de Hey! JAG Algérie, conforme à la loi algérienne n° 18-07 relative à la protection des données à caractère personnel."/><link rel="modulepreload" href="/assets/index-BIP0q45Y.js"/><link rel="modulepreload" href="/assets/privacy-Cf896M2j.js"/><link rel="modulepreload" href="/assets/LegalLayout-BrPxPCXi.js"/><link rel="modulepreload" href="/assets/Footer-p2CJdZpM.js"/><link rel="icon" href="/assets/favicon-32.png"/><link rel="icon" href="/assets/favicon-16.png" sizes="16x16" type="image/png"/><link rel="apple-touch-icon" href="/assets/apple-touch-icon.png"/><link rel="manifest" href="/site.webmanifest"/><link rel="preconnect" href="https://fonts.googleapis.com"/><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous"/><script>window.dataLayer = window.dataLayer || [];
+function gtag(){dataLayer.push(arguments);}
+gtag('js', new Date());
+gtag('config', 'G-L9TXMDE8NM');</script></head><body class="bg-q-background-primary text-q-text-primary"><!--$--><div class="site min-h-dvh bg-ink text-white"><header class="fixed inset-x-0 top-0 z-50 border-b border-white/8 bg-ink/85 backdrop-blur-md"><nav class="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6"><a href="/" class="flex items-center gap-2"><img src="/assets/logo-wordmark.png" alt="Hey! JAG" class="h-9 w-auto" width="90" height="90"/><span class="mt-1 rounded-md border border-jag/50 px-1.5 py-0.5 font-mono-jag text-[10px] font-medium tracking-widest text-jag">DZ</span></a><div class="hidden items-center gap-7 md:flex"><a href="/" class="nav-rail relative py-1 text-sm transition-colors duration-150 text-mist hover:text-white">Accueil</a><a href="/merchant" class="nav-rail relative py-1 text-sm transition-colors duration-150 text-mist hover:text-white">Marchands</a><a href="/driver" class="nav-rail relative py-1 text-sm transition-colors duration-150 text-mist hover:text-white">Chauffeurs</a></div><div class="flex items-center gap-3"><div role="group" aria-label="Langue" class="flex items-center rounded-full border border-white/12 bg-ink-2/80 p-0.5"><button type="button" aria-pressed="true" title="Français" class="min-w-9 rounded-full px-2.5 py-1 text-xs font-semibold transition-colors duration-150 bg-jag text-ink">FR</button><button type="button" aria-pressed="false" title="الدارجة" class="min-w-9 rounded-full px-2.5 py-1 text-xs font-semibold transition-colors duration-150 text-mist hover:text-white">ع</button><button type="button" aria-pressed="false" title="English" class="min-w-9 rounded-full px-2.5 py-1 text-xs font-semibold transition-colors duration-150 text-mist hover:text-white">EN</button></div><a href="/#download" class="hidden rounded-[12px] bg-jag px-4 py-2 text-sm font-semibold text-ink transition-transform duration-100 hover:bg-jag/90 active:translate-y-px sm:block">Télécharger</a><button type="button" aria-label="Menu" aria-expanded="false" class="flex h-10 w-10 items-center justify-center rounded-[12px] border border-white/12 text-white md:hidden"><svg viewBox="0 0 24 24" class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"></path></svg></button></div></nav></header><main class="pt-16"><article dir="ltr" class="mx-auto max-w-3xl px-4 pb-28 pt-16 text-start sm:px-6"><h1 class="font-display text-4xl font-bold tracking-tighter text-white md:text-5xl">Politique de confidentialité</h1><p class="mt-3 font-mono-jag text-xs uppercase tracking-widest text-mute">Dernière mise à jour: 16 juillet 2026</p><div class="mt-8 rounded-[14px] border border-white/10 bg-ink-2 p-5 text-sm leading-relaxed text-mist"><p>La version française du présent document est la seule juridiquement contraignante.</p><p dir="rtl" class="mt-2">النسخة الفرنسية من هذه الوثيقة هي وحدها المعتمدة قانونيا.</p><p class="mt-2">Only the French version of this document is legally binding.</p></div><p class="mt-6 text-base leading-relaxed text-mist">La présente politique décrit les données que Hey! JAG Algérie collecte via le site heyjag.dz et les applications Hey! JAG, la manière dont elles sont utilisées et protégées, et les droits dont vous disposez.</p><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">1<!-- -->. <!-- -->Responsable du traitement</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">Le responsable du traitement des données collectées via le site heyjag.dz et les applications Hey! JAG en Algérie est EURL HEY JAG ALGERIA, société de droit algérien immatriculée au registre du commerce sous le numéro 16/00-1055119B26, dont le siège social est situé au Centre du Commerce et des Affaires, 4e étage, bureau n°22, Mohammadia, Alger, Algérie.</p><p class="mt-3 text-[15px] leading-relaxed text-mist">Pour toute question relative à vos données: contact@heyjag.com.</p></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">2<!-- -->. <!-- -->Cadre légal</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">Les traitements décrits dans la présente politique sont effectués conformément à la loi n° 18-07 du 10 juin 2018 relative à la protection des personnes physiques dans le traitement des données à caractère personnel, sous le contrôle de l&#x27;Autorité nationale de protection des données à caractère personnel (ANPDP).</p></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">3<!-- -->. <!-- -->Données que nous collectons</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">Selon les services que vous utilisez, nous collectons:</p><ul class="mt-3 list-disc space-y-1.5 ps-6 text-[15px] leading-relaxed text-mist marker:text-jag"><li>données d&#x27;identification et de contact: nom, prénom, numéro de téléphone, adresse e-mail, adresses de livraison;</li><li>données de commande et de trajet: articles commandés, points de départ et d&#x27;arrivée, historique des courses et livraisons;</li><li>données de localisation: position GPS pendant une course ou une livraison, pour la mise en relation et le suivi en temps réel;</li><li>données de paiement: mode de paiement choisi et références de transaction (les données complètes de carte sont traitées par les prestataires de paiement agréés, pas par Hey! JAG);</li><li>données techniques et d&#x27;usage: type d&#x27;appareil, identifiants techniques, journaux de connexion, pages consultées;</li><li>pour les partenaires (chauffeurs, marchands): documents professionnels requis (permis, registre de commerce, assurance).</li></ul></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">4<!-- -->. <!-- -->Finalités et bases du traitement</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">Vos données sont traitées pour:</p><ul class="mt-3 list-disc space-y-1.5 ps-6 text-[15px] leading-relaxed text-mist marker:text-jag"><li>créer et gérer votre compte, exécuter vos commandes, courses et réservations (exécution du contrat);</li><li>assurer la sécurité des utilisateurs, notamment dans le cadre du service JAG Women (suivi de trajet, bouton d&#x27;urgence);</li><li>respecter nos obligations légales, comptables et fiscales;</li><li>traiter vos réclamations et demandes de support;</li><li>vous adresser, avec votre consentement, des offres et communications promotionnelles que vous pouvez refuser à tout moment;</li><li>améliorer la plateforme et établir des statistiques d&#x27;usage.</li></ul></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">5<!-- -->. <!-- -->Localisation</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">La position GPS est collectée pendant l&#x27;utilisation active des services de trajet et de livraison, afin de mettre en relation, suivre la course et permettre le partage du trajet en direct (notamment pour JAG Women). Vous pouvez désactiver la localisation dans les réglages de votre appareil; certains services ne pourront alors pas fonctionner.</p></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">6<!-- -->. <!-- -->Cookies</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">Le site utilise des cookies et technologies similaires pour assurer son fonctionnement, mémoriser vos préférences (notamment la langue) et mesurer l&#x27;audience. Vous pouvez configurer votre navigateur pour limiter ou refuser les cookies; certaines fonctionnalités peuvent en être affectées.</p></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">7<!-- -->. <!-- -->Destinataires des données</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">Vos données ne sont pas vendues. Elles sont communiquées uniquement:</p><ul class="mt-3 list-disc space-y-1.5 ps-6 text-[15px] leading-relaxed text-mist marker:text-jag"><li>aux chauffeurs, livreurs et marchands partenaires, dans la stricte mesure nécessaire à l&#x27;exécution de votre commande ou de votre course (prénom, adresse de livraison, point de prise en charge);</li><li>aux prestataires techniques et de paiement agréés, tenus contractuellement à la confidentialité et à la sécurité;</li><li>aux autorités algériennes compétentes, sur réquisition légale.</li></ul></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">8<!-- -->. <!-- -->Transferts hors d&#x27;Algérie</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">Lorsque des données doivent être transférées vers l&#x27;étranger (par exemple pour l&#x27;hébergement technique), ces transferts sont effectués dans le respect des conditions posées par la loi 18-07, y compris, lorsque celle-ci l&#x27;exige, l&#x27;autorisation préalable de l&#x27;ANPDP et des garanties de protection adéquates.</p></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">9<!-- -->. <!-- -->Sécurité</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">Nous mettons en œuvre des mesures techniques et organisationnelles appropriées (chiffrement des échanges, contrôle des accès, journalisation) pour protéger vos données contre l&#x27;accès non autorisé, l&#x27;altération ou la perte. Aucun système n&#x27;étant infaillible, nous vous invitons à protéger vos identifiants et à nous signaler tout incident à contact@heyjag.com.</p></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">10<!-- -->. <!-- -->Durée de conservation</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">Vos données sont conservées pendant la durée de votre relation avec Hey! JAG, puis archivées ou supprimées selon les durées de prescription et obligations légales algériennes (notamment comptables et fiscales). Les données de localisation détaillées sont conservées pour la durée nécessaire au traitement des courses, des réclamations et des obligations de sécurité.</p></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">11<!-- -->. <!-- -->Vos droits</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">Conformément à la loi 18-07, vous disposez d&#x27;un droit d&#x27;accès, de rectification, de mise à jour et de suppression de vos données, d&#x27;un droit d&#x27;opposition pour des raisons légitimes, ainsi que du droit de retirer à tout moment votre consentement aux communications promotionnelles.</p><p class="mt-3 text-[15px] leading-relaxed text-mist">Pour exercer ces droits, écrivez-nous à contact@heyjag.com en justifiant de votre identité. Nous répondons dans les délais prévus par la loi. Vous pouvez également saisir l&#x27;ANPDP de toute réclamation relative au traitement de vos données.</p></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">12<!-- -->. <!-- -->Mineurs</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">La plateforme est réservée aux personnes de 18 ans ou plus. Les enfants ne peuvent utiliser les services de transport qu&#x27;accompagnés d&#x27;un adulte titulaire du compte (notamment dans le cadre de JAG Women). Nous ne collectons pas sciemment de données de mineurs non accompagnés.</p></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">13<!-- -->. <!-- -->Modifications de la présente politique</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">Nous pouvons mettre à jour la présente politique, notamment en cas d&#x27;évolution légale ou des services. La version en vigueur et sa date de mise à jour sont publiées sur cette page; les changements substantiels sont notifiés via la plateforme.</p></section><section class="mt-10"><h2 class="font-display text-xl font-semibold tracking-tight text-white">14<!-- -->. <!-- -->Contact</h2><p class="mt-3 text-[15px] leading-relaxed text-mist">EURL HEY JAG ALGERIA, Centre du Commerce et des Affaires, 4e étage, bureau n°22, Mohammadia, Alger, Algérie. E-mail: contact@heyjag.com.</p></section></article></main><footer class="border-t border-white/8 bg-ink"><div class="fixed bottom-5 z-50 flex flex-col items-end gap-3 end-5"><button type="button" aria-label="Discutez avec nous" aria-expanded="false" class="flex h-14 w-14 items-center justify-center rounded-full bg-[#25d366] text-white shadow-xl transition-transform duration-150 hover:scale-105 active:scale-95"><svg viewBox="0 0 32 32" class="h-7 w-7" fill="currentColor" aria-hidden="true"><path d="M16.04 3C9.02 3 3.32 8.7 3.32 15.72c0 2.24.59 4.42 1.7 6.35L3.2 29l7.11-1.77a12.66 12.66 0 0 0 5.72 1.38h.01c7.01 0 12.72-5.7 12.72-12.72 0-3.4-1.32-6.6-3.72-9A12.65 12.65 0 0 0 16.04 3Zm0 23.47a10.5 10.5 0 0 1-5.36-1.47l-.38-.23-4.22 1.05 1.08-3.99-.25-.4a10.45 10.45 0 0 1-1.6-5.71c0-5.83 4.74-10.57 10.58-10.57 2.82 0 5.48 1.1 7.47 3.1a10.5 10.5 0 0 1 3.1 7.48c0 5.83-4.75 10.57-10.57 10.57Zm5.8-7.92c-.32-.16-1.88-.93-2.17-1.03-.29-.11-.5-.16-.71.16-.21.32-.82 1.03-1 1.24-.19.21-.37.24-.69.08-.32-.16-1.34-.5-2.56-1.58a9.6 9.6 0 0 1-1.77-2.2c-.18-.32-.02-.49.14-.65.14-.14.32-.37.48-.56.16-.19.21-.32.32-.53.1-.21.05-.4-.03-.56-.08-.16-.71-1.72-.98-2.35-.26-.62-.52-.54-.71-.55l-.61-.01c-.21 0-.56.08-.85.4-.29.32-1.11 1.08-1.11 2.64s1.14 3.07 1.3 3.28c.16.21 2.24 3.42 5.42 4.8.76.32 1.35.52 1.81.66.76.24 1.45.21 2 .13.61-.09 1.88-.77 2.14-1.51.27-.74.27-1.37.19-1.5-.08-.14-.29-.22-.61-.38Z"></path></svg></button></div><div class="mx-auto max-w-6xl px-4 py-14 sm:px-6"><div class="grid gap-10 md:grid-cols-[1.4fr_1fr_1fr_1fr]"><div><img src="/assets/logo-wordmark.png" alt="Hey! JAG" class="h-12 w-auto" width="120" height="120"/><p class="mt-4 max-w-[36ch] text-sm leading-relaxed text-mute">L’app tout-en-un propulsée par votre communauté.</p><div class="mt-6"><div class="flex flex-wrap items-center gap-3"><a href="https://apps.apple.com/us/app/hey-jag-customer/id6739027383" target="_blank" rel="noreferrer" class="group flex items-center gap-3 rounded-[14px] border border-white/15 bg-black/60 text-white backdrop-blur transition-colors duration-200 hover:border-jag hover:bg-black/80 active:scale-[0.98] px-3.5 py-2" aria-label="Télécharger sur l’App Store"><svg viewBox="0 0 24 24" class="h-6 w-6 fill-current" aria-hidden="true"><path d="M17.05 12.54c-.03-2.5 2.04-3.7 2.13-3.76-1.16-1.7-2.97-1.93-3.61-1.96-1.54-.16-3 .9-3.78.9-.78 0-1.98-.88-3.26-.85-1.68.02-3.22.97-4.08 2.47-1.74 3.02-.44 7.5 1.25 9.95.83 1.2 1.82 2.55 3.12 2.5 1.25-.05 1.72-.81 3.23-.81s1.93.81 3.25.79c1.34-.03 2.19-1.22 3.01-2.43.95-1.4 1.34-2.75 1.36-2.82-.03-.01-2.6-1-2.62-3.98zM14.55 5.2c.69-.83 1.15-2 1.02-3.15-.99.04-2.18.66-2.89 1.48-.63.73-1.19 1.9-1.04 3.02 1.1.09 2.23-.56 2.91-1.35z"></path></svg><span class="flex flex-col leading-tight text-start"><span class="text-[10px] uppercase tracking-wide text-mist">App Store</span><span class="text-sm font-semibold">iOS</span></span></a><a href="https://play.google.com/store/apps/details?id=com.heyjag.customer" target="_blank" rel="noreferrer" class="group flex items-center gap-3 rounded-[14px] border border-white/15 bg-black/60 text-white backdrop-blur transition-colors duration-200 hover:border-jag hover:bg-black/80 active:scale-[0.98] px-3.5 py-2" aria-label="Disponible sur Google Play"><svg viewBox="0 0 24 24" class="h-6 w-6" aria-hidden="true"><path d="M4.3 2.6c-.4.22-.65.64-.65 1.16v16.47c0 .52.25.94.65 1.16l9.44-9.4z" fill="#00d9ff"></path><path d="M17.1 8.6l-3.36 3.4 3.36 3.4 3.85-2.2c.86-.5.86-1.9 0-2.4z" fill="#ffce00"></path><path d="M4.3 2.6l9.44 9.4 3.36-3.4L6.05 2.3c-.6-.34-1.3-.2-1.75.3z" fill="#00f076"></path><path d="M4.3 21.4c.45.5 1.15.63 1.75.3l11.05-6.3-3.36-3.4z" fill="#ff3a44"></path></svg><span class="flex flex-col leading-tight text-start"><span class="text-[10px] uppercase tracking-wide text-mist">Google Play</span><span class="text-sm font-semibold">Android</span></span></a></div></div></div><div><h3 class="font-mono-jag text-xs uppercase tracking-widest text-mute">Services</h3><ul class="mt-4 space-y-2.5"><li><a href="/#services" class="text-sm text-mist transition-colors hover:text-jag">JAG Food</a></li><li><a href="/#services" class="text-sm text-mist transition-colors hover:text-jag">JAG Ride</a></li><li><a href="/#services" class="text-sm text-mist transition-colors hover:text-jag">JAG Women</a></li><li><a href="/#services" class="text-sm text-mist transition-colors hover:text-jag">JAG Heroes</a></li><li><a href="/#services" class="text-sm text-mist transition-colors hover:text-jag">JAG Jobs</a></li><li><a href="/#services" class="text-sm text-mist transition-colors hover:text-jag">JAG Stay</a></li><li><a href="/#services" class="text-sm text-mist transition-colors hover:text-jag">Hey! JAG POS</a></li></ul></div><div><h3 class="font-mono-jag text-xs uppercase tracking-widest text-mute">Rejoindre</h3><ul class="mt-4 space-y-2.5"><li><a href="/merchant" class="text-sm text-mist transition-colors hover:text-jag">Marchands</a></li><li><a href="/driver" class="text-sm text-mist transition-colors hover:text-jag">Chauffeurs</a></li><li><a href="mailto:contact@heyjag.com" class="text-sm text-mist transition-colors hover:text-jag">Contact</a></li></ul></div><div><h3 class="font-mono-jag text-xs uppercase tracking-widest text-mute">Légal</h3><ul class="mt-4 space-y-2.5"><li><a href="/terms" class="text-sm text-mist transition-colors hover:text-jag">Conditions d’utilisation</a></li><li><a class="text-sm text-mist transition-colors hover:text-jag active" href="/privacy" data-status="active" aria-current="page">Politique de confidentialité</a></li><li><a href="mailto:contact@heyjag.com" class="text-sm text-mist transition-colors hover:text-jag">contact@heyjag.com</a></li></ul></div></div><div class="mt-12 flex flex-col items-start justify-between gap-3 border-t border-white/8 pt-6 sm:flex-row sm:items-center"><p class="text-xs text-mute">© 2026 Hey! JAG Algérie. <!-- -->Tous droits réservés.</p><p dir="ltr" class="font-mono-jag text-xs text-mute">EURL Hey Jag Algeria · RC 16/00-1055119B26 · Mohammadia, Alger · heyjag.dz</p></div></div></footer></div><script>(function(a,f){let l;try{l=JSON.parse(sessionStorage.getItem(a)||"{}")}catch{return}const n=l?.[f||history.state?.__TSR_key];let c=!1;for(const t in n){const e=n[t],o=e?.scrollX,s=e?.scrollY;if(Number.isFinite(o)&&Number.isFinite(s)){if(t==="window")scrollTo(o,s),c=!0;else if(t)try{const r=document.querySelector(t);r&&(r.scrollLeft=o,r.scrollTop=s)}catch{}}}if(c)return;const i=location.hash.slice(1);if(i){const t=history.state?.__hashScrollIntoViewOptions??!0;if(t){const e=document.getElementById(i);e&&e.scrollIntoView(t)}return}scrollTo(0,0)})("tsr-scroll-restoration-v1_3");document.currentScript.remove()</script><!--/$--><script class="$tsr" id="$tsr-stream-barrier">(self.$R=self.$R||{})["tsr"]=[];self.$_TSR={h(){this.hydrated=!0,this.c()},e(){this.streamEnded=!0,this.c()},c(){this.hydrated&&this.streamEnded&&(delete self.$_TSR,delete self.$R.tsr)},p(e){this.initialized?e():this.buffer.push(e)},buffer:[]};$_TSR.router=($R=>$R[0]={manifest:$R[1]={routes:$R[2]={__root__:$R[3]={preloads:$R[4]=["/assets/index-BIP0q45Y.js"],scripts:$R[5]=[$R[6]={attrs:$R[7]={type:"module",async:!0,src:"/assets/index-BIP0q45Y.js"}}]},"/privacy":$R[8]={preloads:$R[9]=["/assets/privacy-Cf896M2j.js","/assets/LegalLayout-BrPxPCXi.js","/assets/Footer-p2CJdZpM.js"]}}},matches:$R[10]=[$R[11]={i:"__root__ ",u:1786774998322,s:"success",ssr:!0},$R[12]={i:" privacy privacy",u:1786774998322,s:"success",ssr:!0}],lastMatchId:" privacy privacy"})($R["tsr"]);$_TSR.e();document.currentScript.remove()</script><script type="module" async="" src="/assets/index-BIP0q45Y.js"></script></body></html>
